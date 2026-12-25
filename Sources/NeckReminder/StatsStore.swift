@@ -10,6 +10,7 @@ final class StatsStore: ObservableObject {
     private let defaults: UserDefaults
     private let key = "dailyStats"
     private let keepDays = 30
+    private let ioQueue = DispatchQueue(label: "NeckReminder.StatsStoreIO", qos: .utility)
     private var dirtyCount = 0
 
     init(defaults: UserDefaults = .standard) {
@@ -47,14 +48,23 @@ final class StatsStore: ObservableObject {
         }
     }
 
-    func save() {
+    func save(synchronous: Bool = false) {
         dirtyCount = 0
         history[today.day] = today
         let keep = Set(lastDays(keepDays).map(\.day))
         let trimmed = history.filter { keep.contains($0.key) }
         history = trimmed
-        if let data = try? JSONEncoder().encode(trimmed) {
-            defaults.set(data, forKey: key)
+        let defaults = self.defaults
+        let key = self.key
+        let writeWork = {
+            if let data = try? JSONEncoder().encode(trimmed) {
+                defaults.set(data, forKey: key)
+            }
+        }
+        if synchronous {
+            ioQueue.sync(execute: writeWork)
+        } else {
+            ioQueue.async(execute: writeWork)
         }
     }
 }

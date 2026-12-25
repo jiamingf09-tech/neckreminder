@@ -97,8 +97,11 @@ final class ActivityMonitor {
     private var recentSamples: [(input: Bool, key: Bool)] = []
     private var lastSampleAt: Date?
     private var cachedContextAt: Date = .distantPast
+    private var isRefreshingContext = false
     private var cachedWindows = WindowInspector.Result()
     private var cachedDevices = MediaDevices.Status()
+
+    private let contextQueue = DispatchQueue(label: "NeckReminder.ActivityContext", qos: .utility)
 
     private var screenSaverRunning = false
     private var displaysAsleep = false
@@ -159,23 +162,35 @@ final class ActivityMonitor {
 
         let front = NSWorkspace.shared.frontmostApplication
 
-        // The heavier context checks only matter once the user is quiet; while they are
-        // typing, refresh them now and then.
+        // The heavier context checks (IOKit assertions, WindowServer list, CoreAudio HAL,
+        // camera discovery) run off the main thread so they never hitch UI or countdowns.
         let contextAge = now.timeIntervalSince(cachedContextAt)
-        if (idle > 20 && contextAge > 4) || contextAge > 30 {
-            let scan = Self.scanAssertions()
-            cachedMediaApps = scan.displayAwake
-            cachedWindows = WindowInspector.inspect(frontmostPID: front?.processIdentifier)
-            cachedDevices = MediaDevices.status()
-            // Dedicated players count while their audio is running; anything else (browsers,
-            // chat apps…) only when it says it is audibly playing.
-            var audible = scan.audible
-            for id in cachedDevices.outputApps where MediaPlayers.bundleIDs.contains(id) && !audible.contains(where: { $0.bundleID == id }) {
-                let name = NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName ?? id
-                audible.append(AppRef(name: name, bundleID: id))
+        if !isRefreshingContext && ((idle > 20 && contextAge > 4) || contextAge > 30) {
+            isRefreshingContext = true
+            let frontPID = front?.processIdentifier
+            let screenSizes = NSScreen.screens.map(\.frame.size)
+            contextQueue.async { [weak self] in
+                let scan = Self.scanAssertions()
+                let windows = WindowInspector.inspect(frontmostPID: frontPID, screenSizes: screenSizes)
+                let devices = MediaDevices.status()
+                var audible = scan.audible
+                for id in devices.outputApps where MediaPlayers.bundleIDs.contains(id) && !audible.contains(where: { $0.bundleID == id }) {
+                    let name = NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName ?? id
+                    audible.append(AppRef(name: name, bundleID: id))
+                }
+                let finishedAt = Date()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.cachedMediaApps = scan.displayAwake
+                        self.cachedWindows = windows
+                        self.cachedDevices = devices
+                        self.cachedAudible = audible
+                        self.cachedContextAt = finishedAt
+                        self.isRefreshingContext = false
+                    }
+                }
             }
-            cachedAudible = audible
-            cachedContextAt = now
         }
 
         // Picture in picture: the system PiP window, or a floating window of an app that is
@@ -242,8 +257,8 @@ final class ActivityMonitor {
     // MARK: - Display-sleep assertions
 
     /// Keep-awake utilities hold display assertions without anyone watching; ignore them.
-    private static let keepAwakeMarkers = ["caffeinate", "caffeine", "amphetamine", "keepingyouawake",
-                                           "lungo", "theine", "jiggler", "insomnia", "nosleep", "owly", "neckreminder"]
+    private nonisolated static let keepAwakeMarkers = ["caffeinate", "caffeine", "amphetamine", "keepingyouawake",
+                                                       "lungo", "theine", "jiggler", "insomnia", "nosleep", "owly", "neckreminder"]
 
     struct AssertionScan {
         /// GUI apps keeping the display awake (video, slideshow, call).
@@ -254,11 +269,11 @@ final class ActivityMonitor {
         var audible: [AppRef] = []
     }
 
-    private static let displayTypes: Set<String> = ["PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"]
-    private static let sleepTypes: Set<String> = ["PreventUserIdleSystemSleep", "NoIdleSleepAssertion", "PreventSystemSleep"]
-    private static let audioWords = ["audio", "playing", "playback", "music", "sound", "media"]
+    private nonisolated static let displayTypes: Set<String> = ["PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"]
+    private nonisolated static let sleepTypes: Set<String> = ["PreventUserIdleSystemSleep", "NoIdleSleepAssertion", "PreventSystemSleep"]
+    private nonisolated static let audioWords = ["audio", "playing", "playback", "music", "sound", "media"]
 
-    static func scanAssertions() -> AssertionScan {
+    nonisolated static func scanAssertions() -> AssertionScan {
         var unmanaged: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess,
               let byPID = unmanaged?.takeRetainedValue() as NSDictionary? else { return AssertionScan() }
@@ -302,22 +317,23 @@ final class ActivityMonitor {
     }
 
     /// Bundle id of the app a (possibly helper) process belongs to.
-    private static func bundleID(path: String, app: NSRunningApplication?) -> String? {
+    private nonisolated static func bundleID(path: String, app: NSRunningApplication?) -> String? {
         if app?.activationPolicy == .regular, let id = app?.bundleIdentifier { return id }
         if let range = path.range(of: ".app/") {
-            return Bundle(path: String(path[..<range.lowerBound]) + ".app")?.bundleIdentifier
+            let appPath = String(path[..<range.lowerBound]) + ".app"
+            return MediaDevices.cachedBundleID(forAppPath: appPath)
         }
         return nil
     }
 
-    private static func executablePath(_ pid: pid_t) -> String? {
+    private nonisolated static func executablePath(_ pid: pid_t) -> String? {
         var buffer = [CChar](repeating: 0, count: 4096)
         let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         guard length > 0 else { return nil }
         return String(cString: buffer)
     }
 
-    private static func displayName(pid: pid_t, path: String, app: NSRunningApplication?) -> String {
+    private nonisolated static func displayName(pid: pid_t, path: String, app: NSRunningApplication?) -> String {
         if let name = app?.localizedName, app?.activationPolicy == .regular { return name }
         // ".../Google Chrome.app/Contents/Frameworks/.../Google Chrome Helper" -> "Google Chrome"
         if let range = path.range(of: ".app/") {

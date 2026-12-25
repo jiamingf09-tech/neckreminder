@@ -96,14 +96,28 @@ final class ReminderController: NSObject, ObservableObject {
     }
 
     func saveState() {
-        stats.save()
-        learning.save()
+        stats.save(synchronous: true)
+        learning.save(synchronous: true)
     }
 
     // MARK: - Sampling
 
     @objc private func tick() {
         let now = Date()
+
+        // Expire one-off suppressions.
+        if let until = prefs.pausedUntil, until <= now { prefs.pausedUntil = nil }
+        if let day = prefs.ignoredDay, day != DayKey.string(for: now) { prefs.ignoredDay = nil }
+
+        if isRelaxing {
+            // The relax session owns this time; skip hardware/IPC polling so the countdown stays smooth.
+            if let last = lastTick { learning.record(.relax, from: last, to: now) }
+            lastTick = now
+            publish(now: now)
+            onTick?()
+            return
+        }
+
         let snap = monitor.snapshot()
         snapshot = snap
         lastSampleWasMedia = snap.sample.mediaPlaying
@@ -135,22 +149,10 @@ final class ReminderController: NSObject, ObservableObject {
             }
         }
         sample.graceOverride = grace
-        currentGrace = grace
-        presenceProbability = sample.idleSeconds > tracker.config.activeWindow
+        if currentGrace != grace { currentGrace = grace }
+        let newProb = sample.idleSeconds > tracker.config.activeWindow
             ? model.probabilityPresent(context, after: sample.idleSeconds) : nil
-
-        // Expire one-off suppressions.
-        if let until = prefs.pausedUntil, until <= now { prefs.pausedUntil = nil }
-        if let day = prefs.ignoredDay, day != DayKey.string(for: now) { prefs.ignoredDay = nil }
-
-        if isRelaxing {
-            // The relax session owns this time; the counter is suspended.
-            if let last = lastTick { learning.record(.relax, from: last, to: now) }
-            lastTick = now
-            publish(now: now)
-            onTick?()
-            return
-        }
+        if presenceProbability != newProb { presenceProbability = newProb }
 
         // Moving the mouse while the "still there?" hint is up answers it; record that before
         // the silence is processed so the user isn't asked the same thing again.
@@ -215,14 +217,18 @@ final class ReminderController: NSObject, ObservableObject {
     }
 
     private func publish(now: Date = Date()) {
-        state = tracker.state
-        continuousUse = tracker.continuousUse
-        remaining = policy.remaining(use: tracker.continuousUse)
-        suppression = ReminderGate.suppression(at: now,
-                                               enabled: prefs.enabled,
-                                               pausedUntil: prefs.pausedUntil,
-                                               ignoredDay: prefs.ignoredDay,
-                                               rules: prefs.schedule)
+        let newState = tracker.state
+        let newUse = tracker.continuousUse
+        let newRemaining = policy.remaining(use: newUse)
+        let newSuppression = ReminderGate.suppression(at: now,
+                                                      enabled: prefs.enabled,
+                                                      pausedUntil: prefs.pausedUntil,
+                                                      ignoredDay: prefs.ignoredDay,
+                                                      rules: prefs.schedule)
+        if state != newState { state = newState }
+        if continuousUse != newUse { continuousUse = newUse }
+        if remaining != newRemaining { remaining = newRemaining }
+        if suppression != newSuppression { suppression = newSuppression }
     }
 
     private func shouldFire() -> Bool {
@@ -598,16 +604,29 @@ final class ReminderController: NSObject, ObservableObject {
         }
     }
 
+    private static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+
+    private static let shortDateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
+
     var suppressionText: String? {
         guard let suppression else { return nil }
         switch suppression {
         case .disabled: return tr("提醒已关闭", "Reminders are off")
         case .paused(let until):
             if until == .distantFuture { return tr("已暂停", "Paused") }
-            let f = DateFormatter()
-            f.dateStyle = Calendar.current.isDateInToday(until) ? .none : .short
-            f.timeStyle = .short
-            return tr("已暂停至 \(f.string(from: until))", "Paused until \(f.string(from: until))")
+            let formatter = Calendar.current.isDateInToday(until) ? Self.shortTimeFormatter : Self.shortDateTimeFormatter
+            let text = formatter.string(from: until)
+            return tr("已暂停至 \(text)", "Paused until \(text)")
         case .ignoredToday: return tr("今日已忽略提醒", "Skipped for today")
         case .skippedWeekday: return tr("今天是跳过日", "Today is a day off")
         case .quietPeriod(let range): return tr("免打扰时段 \(range.label)", "Quiet hours \(range.label)")

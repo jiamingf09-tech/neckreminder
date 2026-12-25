@@ -17,6 +17,7 @@ final class ContentStore: ObservableObject {
     }
 
     private let url: URL
+    private let ioQueue = DispatchQueue(label: "NeckReminder.ContentStoreIO", qos: .utility)
 
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -99,6 +100,9 @@ final class ContentStore: ObservableObject {
 
     private func persist() {
         let stored = Stored(customExercises: customExercises, customRoutines: customRoutines, lastDone: lastDone)
-        if let data = try? JSONEncoder().encode(stored) { try? data.write(to: url, options: .atomic) }
+        let targetURL = url
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(stored) { try? data.write(to: targetURL, options: .atomic) }
+        }
     }
 }

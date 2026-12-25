@@ -9,8 +9,12 @@ final class LearningStore: ObservableObject {
     @Published private(set) var episodes: [GapEpisode] = []
     @Published private(set) var timeline = Timeline()
     @Published private(set) var model: PresenceModel
+    @Published private(set) var awaitingReviewCount: Int = 0
 
     private let directory: URL
+    private let ioQueue = DispatchQueue(label: "NeckReminder.LearningStoreIO", qos: .utility)
+    private let fitQueue = DispatchQueue(label: "NeckReminder.ModelFit", qos: .utility)
+    private var fitGeneration = 0
     private var dirty = false
     private var lastSave = Date.distantPast
 
@@ -21,6 +25,7 @@ final class LearningStore: ObservableObject {
         directory = base.appendingPathComponent("NeckReminder", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         load()
+        recomputeAwaitingReviewCount()
         refit()
     }
 
@@ -29,6 +34,7 @@ final class LearningStore: ObservableObject {
     func add(_ episode: GapEpisode) {
         episodes.append(episode)
         if episodes.count > 3000 { episodes.removeFirst(episodes.count - 3000) }
+        recomputeAwaitingReviewCount()
         if episode.label != nil { refit() }
         markDirty()
     }
@@ -42,6 +48,7 @@ final class LearningStore: ObservableObject {
         episodes[i].label = label
         episodes[i].source = source
         episodes[i].awaitingReview = false
+        recomputeAwaitingReviewCount()
         refit()
         markDirty()
     }
@@ -60,6 +67,7 @@ final class LearningStore: ObservableObject {
     func markAwaitingReview(_ id: UUID) {
         guard let i = episodes.firstIndex(where: { $0.id == id }), episodes[i].source != .user else { return }
         episodes[i].awaitingReview = true
+        recomputeAwaitingReviewCount()
         markDirty()
     }
 
@@ -68,7 +76,10 @@ final class LearningStore: ObservableObject {
         return episodes.filter { $0.context.appID == appID && $0.source == .user }.count
     }
 
-    var awaitingReviewCount: Int { episodes.filter { $0.awaitingReview && $0.source != .user }.count }
+    private func recomputeAwaitingReviewCount() {
+        let count = episodes.reduce(0) { $0 + (($1.awaitingReview && $1.source != .user) ? 1 : 0) }
+        if awaitingReviewCount != count { awaitingReviewCount = count }
+    }
 
     // MARK: Model
 
@@ -79,9 +90,25 @@ final class LearningStore: ObservableObject {
     }
 
     private func refit() {
-        var m = model
-        m.fit(episodes)
-        model = m
+        fitGeneration &+= 1
+        let gen = fitGeneration
+        let snapshotEpisodes = episodes
+        var baseModel = PresenceModel(readingGrace: model.readingGrace, mediaGrace: model.mediaGrace)
+        if snapshotEpisodes.count <= 100 {
+            baseModel.fit(snapshotEpisodes)
+            model = baseModel
+            return
+        }
+        fitQueue.async { [weak self] in
+            var fitted = baseModel
+            fitted.fit(snapshotEpisodes)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.fitGeneration == gen else { return }
+                    self.model = fitted
+                }
+            }
+        }
     }
 
     /// Per-app learned grace for apps the user has answered about.
@@ -109,6 +136,7 @@ final class LearningStore: ObservableObject {
     func clearAll() {
         episodes = []
         timeline = Timeline()
+        recomputeAwaitingReviewCount()
         refit()
         save()
     }
@@ -135,15 +163,30 @@ final class LearningStore: ObservableObject {
         if Date().timeIntervalSince(lastSave) > 60 { save() }
     }
 
-    func save() {
-        let cutoff = Date().addingTimeInterval(-8 * 86_400)
+    func save(synchronous: Bool = false) {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-8 * 86_400)
         timeline.prune(before: cutoff)
-        episodes.removeAll { $0.gap.end < Date().addingTimeInterval(-90 * 86_400) }
-        let encoder = JSONEncoder()
-        if let data = try? encoder.encode(episodes) { try? data.write(to: episodesURL, options: .atomic) }
-        if let data = try? encoder.encode(timeline) { try? data.write(to: timelineURL, options: .atomic) }
+        let epCutoff = now.addingTimeInterval(-90 * 86_400)
+        let beforeCount = episodes.count
+        episodes.removeAll { $0.gap.end < epCutoff }
+        if episodes.count != beforeCount { recomputeAwaitingReviewCount() }
+        let snapshotEpisodes = episodes
+        let snapshotTimeline = timeline
+        let epURL = episodesURL
+        let tlURL = timelineURL
         dirty = false
-        lastSave = Date()
+        lastSave = now
+        let writeWork = {
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(snapshotEpisodes) { try? data.write(to: epURL, options: .atomic) }
+            if let data = try? encoder.encode(snapshotTimeline) { try? data.write(to: tlURL, options: .atomic) }
+        }
+        if synchronous {
+            ioQueue.sync(execute: writeWork)
+        } else {
+            ioQueue.async(execute: writeWork)
+        }
     }
 
     func saveIfNeeded() { if dirty { save() } }

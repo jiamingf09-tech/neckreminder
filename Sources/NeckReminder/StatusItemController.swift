@@ -53,10 +53,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             }
         }
         if button.title != title { button.title = title }
-        button.appearsDisabled = controller.suppression != nil || controller.state == .away
-        button.toolTip = "NeckReminder — " + tr("已连续使用 \(formatMinutes(controller.continuousUse))",
-                                                "\(formatMinutes(controller.continuousUse)) of continuous use")
+        let disabled = controller.suppression != nil || controller.state == .away
+        if button.appearsDisabled != disabled { button.appearsDisabled = disabled }
+        let tip = "NeckReminder — " + tr("已连续使用 \(formatMinutes(controller.continuousUse))",
+                                         "\(formatMinutes(controller.continuousUse)) of continuous use")
+        if button.toolTip != tip { button.toolTip = tip }
     }
+
+    private static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        return f
+    }()
 
     // MARK: NSMenuDelegate
 
@@ -111,9 +119,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let holdMenu = NSMenu()
         holdMenu.autoenablesItems = false
         if let until = prefs.presenceHoldUntil, until > Date() {
-            let f = DateFormatter()
-            f.timeStyle = .short
-            let info = NSMenuItem(title: tr("进行中，至 \(f.string(from: until))", "On until \(f.string(from: until))"), action: nil, keyEquivalent: "")
+            let info = NSMenuItem(title: tr("进行中，至 \(Self.shortTimeFormatter.string(from: until))",
+                                            "On until \(Self.shortTimeFormatter.string(from: until))"), action: nil, keyEquivalent: "")
             info.isEnabled = false
             holdMenu.addItem(info)
             holdMenu.addItem(makeItem(tr("结束", "End now"), #selector(endHold)))

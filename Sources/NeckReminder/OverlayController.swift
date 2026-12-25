@@ -57,10 +57,14 @@ final class OverlayModel: ObservableObject {
     @Published var subtitle = ""
     @Published var opacity = 0.45
     @Published var celebrating = false
-    @Published var secondsLeft = 0
     @Published var primary = OverlayButton(id: "", title: "")
     @Published var secondary: [OverlayButton] = []
     var footnote: (Int) -> String? = { _ in nil }
+}
+
+@MainActor
+final class OverlayCountdownModel: ObservableObject {
+    @Published var secondsLeft = 0
 }
 
 /// The optional full-screen reminder.
@@ -75,6 +79,7 @@ final class OverlayController: NSObject {
     private var backdrops: [OverlayPanel] = []
     private var actionsPanel: OverlayPanel?
     private let model = OverlayModel()
+    private let countdownModel = OverlayCountdownModel()
     private var countdown: Timer?
     private var onAction: ((String) -> Void)?
     private var onTimeout: (() -> Void)?
@@ -101,7 +106,7 @@ final class OverlayController: NSObject {
         model.footnote = content.footnote
         model.opacity = opacity
         model.celebrating = false
-        model.secondsLeft = autoHideSeconds
+        countdownModel.secondsLeft = autoHideSeconds
 
         let screens = mode == .allScreens ? NSScreen.screens : [active]
         for screen in screens {
@@ -109,7 +114,7 @@ final class OverlayController: NSObject {
             backdrops.append(panel)
         }
 
-        let actions = OverlayActionsView(model: model) { [weak self] id in
+        let actions = OverlayActionsView(model: model, countdown: countdownModel) { [weak self] id in
             self?.onAction?(id)
         }
         let host = FirstMouseHostingView(rootView: actions.environment(\.colorScheme, .dark))
@@ -133,14 +138,15 @@ final class OverlayController: NSObject {
 
         if autoHideSeconds > 0 {
             let timer = Timer(timeInterval: 1, target: self, selector: #selector(countdownTick), userInfo: nil, repeats: true)
+            timer.tolerance = 0.1
             RunLoop.main.add(timer, forMode: .common)
             countdown = timer
         }
     }
 
     @objc private func countdownTick() {
-        model.secondsLeft -= 1
-        if model.secondsLeft <= 0 {
+        countdownModel.secondsLeft -= 1
+        if countdownModel.secondsLeft <= 0 {
             let timeout = onTimeout
             dismiss(animated: true)
             timeout?()
@@ -190,7 +196,7 @@ final class OverlayController: NSObject {
             backdrops = [panel]
         }
         model.celebrating = true
-        model.secondsLeft = 0
+        countdownModel.secondsLeft = 0
         model.title = tr("好样的！", "Nice one!")
         model.subtitle = tr("跟着指南，花几分钟放松一下颈椎吧", "Let's spend a few minutes loosening up your neck")
 
@@ -217,7 +223,7 @@ final class OverlayController: NSObject {
         model.title = title
         model.subtitle = subtitle
         model.opacity = 0.22
-        model.secondsLeft = 0
+        countdownModel.secondsLeft = 0
         let panel = makeBackdrop(on: screen)
         if let container = panel.contentView {
             let fireworks = FireworksView(frame: container.bounds)
@@ -290,6 +296,7 @@ struct OverlayBackdropView: View {
 
 struct OverlayActionsView: View {
     @ObservedObject var model: OverlayModel
+    let countdown: OverlayCountdownModel
     let onAction: (String) -> Void
 
     var body: some View {
@@ -317,15 +324,24 @@ struct OverlayActionsView: View {
                 }
             }
 
-            if let note = model.footnote(model.secondsLeft) {
-                Text(note)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.white.opacity(0.85))
-                    .shadow(color: .black.opacity(0.8), radius: 3)
-            }
+            OverlayFootnoteView(countdown: countdown, footnote: model.footnote)
         }
         .padding(16)
         .fixedSize()
+    }
+}
+
+private struct OverlayFootnoteView: View {
+    @ObservedObject var countdown: OverlayCountdownModel
+    let footnote: (Int) -> String?
+
+    var body: some View {
+        if let note = footnote(countdown.secondsLeft) {
+            Text(note)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+                .shadow(color: .black.opacity(0.8), radius: 3)
+        }
     }
 }
 
@@ -363,6 +379,8 @@ struct OverlaySecondaryButtonStyle: ButtonStyle {
 
 /// Two "party cannons" firing from the bottom corners. Purely decorative and click-through.
 final class ConfettiView: NSView {
+    private static var imageCache: [String: CGImage] = [:]
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -422,6 +440,8 @@ final class ConfettiView: NSView {
     }
 
     private static func image(color: NSColor, round: Bool) -> CGImage? {
+        let key = "\(color.description)-\(round)"
+        if let cached = imageCache[key] { return cached }
         let width = round ? 9 : 14, height = round ? 9 : 8
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
@@ -429,6 +449,8 @@ final class ConfettiView: NSView {
         ctx.setFillColor(color.usingColorSpace(.deviceRGB)?.cgColor ?? color.cgColor)
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         if round { ctx.fillEllipse(in: rect) } else { ctx.fill(rect) }
-        return ctx.makeImage()
+        guard let img = ctx.makeImage() else { return nil }
+        imageCache[key] = img
+        return img
     }
 }

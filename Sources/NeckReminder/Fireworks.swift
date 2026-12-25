@@ -110,7 +110,10 @@ final class FireworksView: NSView {
         NSColor(calibratedRed: 1.0, green: 0.55, blue: 0.85, alpha: 1),
     ]
 
+    private static var dotCache: [Int: CGImage] = [:]
+
     private static func dot(diameter: Int) -> CGImage? {
+        if let cached = dotCache[diameter] { return cached }
         guard let ctx = CGContext(data: nil, width: diameter, height: diameter, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -120,7 +123,9 @@ final class FireworksView: NSView {
             let c = CGPoint(x: rect.midX, y: rect.midY)
             ctx.drawRadialGradient(gradient, startCenter: c, startRadius: 0, endCenter: c, endRadius: CGFloat(diameter) / 2, options: [])
         }
-        return ctx.makeImage()
+        guard let img = ctx.makeImage() else { return nil }
+        dotCache[diameter] = img
+        return img
     }
 }
 

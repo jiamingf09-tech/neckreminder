@@ -20,12 +20,12 @@ enum WindowInspector {
         "Screenshot", "screencaptureui", "WindowManager",
     ]
 
-    static func inspect(frontmostPID: pid_t?) -> Result {
+    static func inspect(frontmostPID: pid_t?, screenSizes: [CGSize]) -> Result {
         var result = Result()
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return result }
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let screens = NSScreen.screens.map(\.frame.size)
+        let screens = screenSizes
         let largestArea = screens.map { $0.width * $0.height }.max() ?? 1
 
         for info in list {

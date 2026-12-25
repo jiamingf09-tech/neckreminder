@@ -11,9 +11,12 @@ final class RelaxSession: NSObject, ObservableObject {
     @Published private(set) var routine: Routine?
     @Published private(set) var phase: Phase = .prepare
     @Published private(set) var index = 0
-    @Published private(set) var stepRemaining: TimeInterval = 0
     @Published private(set) var isPaused = false
     @Published private(set) var finished = false
+    /// Deadline of the current phase while running (nil when paused or idle).
+    @Published private(set) var stepEnd: Date?
+    /// Frozen remaining seconds while paused (also used as initial duration).
+    @Published private(set) var pausedRemaining: TimeInterval = 0
 
     var onStarted: (() -> Void)?
     /// `active` = time actually spent on the routine (pauses excluded), `total` = routine length.
@@ -23,11 +26,13 @@ final class RelaxSession: NSObject, ObservableObject {
     var onExerciseDone: ((String) -> Void)?
 
     private let prefs: Preferences
-    private var timer: Timer?
-    private var stepEnd: Date?
+    private var stepTimer: Timer?
     private var runningSince: Date?
     private var activeTime: TimeInterval = 0
-    private let speech = AVSpeechSynthesizer()
+    private var speech: AVSpeechSynthesizer?
+    private var cachedVoiceLang: String?
+    private var cachedVoice: AVSpeechSynthesisVoice?
+    private var cachedSounds: [String: NSSound] = [:]
 
     init(prefs: Preferences) {
         self.prefs = prefs
@@ -54,17 +59,23 @@ final class RelaxSession: NSObject, ObservableObject {
         return TimeInterval(phase == .prepare ? max(1, prep) : step.seconds)
     }
 
-    var totalRemaining: TimeInterval {
+    func stepRemaining(at date: Date = Date()) -> TimeInterval {
+        if isPaused { return max(0, pausedRemaining) }
+        guard let stepEnd else { return max(0, pausedRemaining) }
+        return max(0, stepEnd.timeIntervalSince(date))
+    }
+
+    func totalRemaining(at date: Date = Date()) -> TimeInterval {
         guard let routine, let step = currentStep else { return 0 }
         let later = routine.steps.dropFirst(index + 1).reduce(0) { $0 + $1.seconds + prep }
         let rest = phase == .prepare ? step.seconds : 0
-        return stepRemaining + TimeInterval(rest + later)
+        return stepRemaining(at: date) + TimeInterval(rest + later)
     }
 
-    var overallProgress: Double {
+    func overallProgress(at date: Date = Date()) -> Double {
         guard let routine else { return 0 }
         let total = TimeInterval(routine.totalSeconds(withPreparation: prep))
-        return total > 0 ? 1 - totalRemaining / total : 0
+        return total > 0 ? max(0, min(1, 1 - totalRemaining(at: date) / total)) : 0
     }
 
     func start(_ routine: Routine) {
@@ -76,9 +87,6 @@ final class RelaxSession: NSObject, ObservableObject {
         activeTime = 0
         onStarted?()
         go(to: 0)
-        let t = Timer(timeInterval: 0.25, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
     }
 
     func togglePause() {
@@ -87,7 +95,10 @@ final class RelaxSession: NSObject, ObservableObject {
 
     func pause() {
         guard isRunning, !isPaused else { return }
-        stepRemaining = max(0, stepEnd?.timeIntervalSinceNow ?? 0)
+        stepTimer?.invalidate()
+        stepTimer = nil
+        pausedRemaining = max(0, stepEnd?.timeIntervalSinceNow ?? pausedRemaining)
+        stepEnd = nil
         isPaused = true
         if let pausedAt = runningSince { activeTime += Date().timeIntervalSince(pausedAt) }
         runningSince = nil
@@ -96,9 +107,10 @@ final class RelaxSession: NSObject, ObservableObject {
 
     func resume() {
         guard isRunning, isPaused else { return }
-        stepEnd = Date().addingTimeInterval(stepRemaining)
+        stepEnd = Date().addingTimeInterval(pausedRemaining)
         isPaused = false
         runningSince = Date()
+        scheduleStepTimer()
         onPauseChanged?(false)
     }
 
@@ -109,7 +121,7 @@ final class RelaxSession: NSObject, ObservableObject {
             beginExercise()
             return
         }
-        if let step = currentStep, stepRemaining <= TimeInterval(step.seconds) / 2 {
+        if let step = currentStep, stepRemaining() <= TimeInterval(step.seconds) / 2 {
             onExerciseDone?(step.exercise.id)
         }
         if index + 1 < routine.steps.count { go(to: index + 1) } else { complete() }
@@ -143,8 +155,9 @@ final class RelaxSession: NSObject, ObservableObject {
             return
         }
         phase = .prepare
-        stepRemaining = TimeInterval(prep)
-        stepEnd = Date().addingTimeInterval(stepRemaining)
+        pausedRemaining = TimeInterval(prep)
+        stepEnd = Date().addingTimeInterval(pausedRemaining)
+        scheduleStepTimer()
         announcePrepare(step)
     }
 
@@ -152,8 +165,9 @@ final class RelaxSession: NSObject, ObservableObject {
         guard let step = currentStep else { return }
         unpauseIfNeeded()
         phase = .exercise
-        stepRemaining = TimeInterval(step.seconds)
-        stepEnd = Date().addingTimeInterval(stepRemaining)
+        pausedRemaining = TimeInterval(step.seconds)
+        stepEnd = Date().addingTimeInterval(pausedRemaining)
+        scheduleStepTimer()
         announceStart(step)
     }
 
@@ -165,27 +179,45 @@ final class RelaxSession: NSObject, ObservableObject {
         }
     }
 
-    @objc private func tick() {
+    private func scheduleStepTimer() {
+        stepTimer?.invalidate()
+        stepTimer = nil
         guard isRunning, !isPaused, let stepEnd else { return }
-        stepRemaining = max(0, stepEnd.timeIntervalSinceNow)
-        if stepRemaining <= 0 { next() }
+        let delay = max(0.01, stepEnd.timeIntervalSinceNow)
+        let t = Timer(timeInterval: delay, target: self, selector: #selector(stepTimerFired), userInfo: nil, repeats: false)
+        t.tolerance = 0.02
+        RunLoop.main.add(t, forMode: .common)
+        stepTimer = t
+    }
+
+    @objc private func stepTimerFired() {
+        stepTimer = nil
+        guard isRunning, !isPaused, let stepEnd else { return }
+        let left = stepEnd.timeIntervalSinceNow
+        if left > 0.05 {
+            scheduleStepTimer()
+            return
+        }
+        next()
     }
 
     /// Voice guidance switched off mid-session: stop talking right away.
     func voiceSettingChanged() {
-        if !prefs.voiceGuidance { speech.stopSpeaking(at: .immediate) }
+        if !prefs.voiceGuidance { speech?.stopSpeaking(at: .immediate) }
     }
 
     private func complete() {
-        if prefs.stepChime { NSSound(named: "Glass")?.play() }
+        if prefs.stepChime { playChime("Glass") }
         if prefs.voiceGuidance { say(tr("完成！做得很好。", "All done. Great job.")) }
         end(completed: true)
         finished = true
     }
 
     private func end(completed: Bool) {
-        timer?.invalidate()
-        timer = nil
+        stepTimer?.invalidate()
+        stepTimer = nil
+        stepEnd = nil
+        pausedRemaining = 0
         let total = TimeInterval(routine?.totalSeconds ?? 0)
         let elapsed = activeTime + (runningSince.map { Date().timeIntervalSince($0) } ?? 0)
         runningSince = nil
@@ -193,13 +225,27 @@ final class RelaxSession: NSObject, ObservableObject {
         if !completed {
             routine = nil
             finished = false
-            speech.stopSpeaking(at: .immediate)
+            speech?.stopSpeaking(at: .immediate)
         }
         onEnded?(completed, elapsed, total)
     }
 
+    private func playChime(_ name: String) {
+        let sound: NSSound?
+        if let existing = cachedSounds[name] {
+            sound = existing
+        } else if let loaded = NSSound(named: name) {
+            cachedSounds[name] = loaded
+            sound = loaded
+        } else {
+            sound = nil
+        }
+        sound?.stop()
+        sound?.play()
+    }
+
     private func announcePrepare(_ step: RoutineStep) {
-        if prefs.stepChime { NSSound(named: "Tink")?.play() }
+        if prefs.stepChime { playChime("Tink") }
         if prefs.voiceGuidance {
             var text = tr("下一个：", "Next: ") + step.title
             if let first = step.exercise.howTo.first { text += tr("。", ". ") + first.text }
@@ -208,7 +254,7 @@ final class RelaxSession: NSObject, ObservableObject {
     }
 
     private func announceStart(_ step: RoutineStep) {
-        if prefs.stepChime { NSSound(named: "Pop")?.play() }
+        if prefs.stepChime { playChime("Pop") }
         if prefs.voiceGuidance && prep > 0 { say(tr("开始", "Go")) }
         if prefs.voiceGuidance && prep == 0 {
             var text = step.title
@@ -218,9 +264,25 @@ final class RelaxSession: NSObject, ObservableObject {
     }
 
     private func say(_ text: String) {
-        speech.stopSpeaking(at: .immediate)
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: L10n.isChinese ? "zh-CN" : "en-US")
-        speech.speak(utterance)
+        let lang = L10n.isChinese ? "zh-CN" : "en-US"
+        // Defer TTS to the next run-loop turn so the step transition UI renders first.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.prefs.voiceGuidance else { return }
+                let synth = self.speech ?? {
+                    let s = AVSpeechSynthesizer()
+                    self.speech = s
+                    return s
+                }()
+                synth.stopSpeaking(at: .immediate)
+                let utterance = AVSpeechUtterance(string: text)
+                if self.cachedVoiceLang != lang {
+                    self.cachedVoiceLang = lang
+                    self.cachedVoice = AVSpeechSynthesisVoice(language: lang)
+                }
+                utterance.voice = self.cachedVoice
+                synth.speak(utterance)
+            }
+        }
     }
 }

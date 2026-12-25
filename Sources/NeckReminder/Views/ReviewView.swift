@@ -294,20 +294,16 @@ struct TimelineBar: View {
         let hours = Int((span / 3600).rounded())
         let step = hours > 12 ? 3 : (hours > 6 ? 2 : 1)
         return VStack(alignment: .leading, spacing: 4) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05))
-                    ForEach(Array(segments.enumerated()), id: \.offset) { _, s in
-                        let x = geo.size.width * CGFloat(s.start.timeIntervalSince(r.start) / span)
-                        let w = max(1, geo.size.width * CGFloat(s.duration / span))
-                        Rectangle()
-                            .fill(Self.color(s.kind))
-                            .frame(width: w, height: geo.size.height)
-                            .offset(x: x)
-                    }
+            Canvas { context, size in
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color.primary.opacity(0.05)))
+                for s in segments {
+                    let x = size.width * CGFloat(s.start.timeIntervalSince(r.start) / span)
+                    let w = max(1, size.width * CGFloat(s.duration / span))
+                    context.fill(Path(CGRect(x: x, y: 0, width: w, height: size.height)),
+                                 with: .color(Self.color(s.kind)))
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
             .frame(height: 30)
             GeometryReader { geo in
                 ForEach(Array(stride(from: 0, through: hours, by: step)), id: \.self) { h in

@@ -122,12 +122,29 @@ enum MediaDevices {
         }
     }
 
+    private static let bundleCacheLock = NSLock()
+    private static var bundleIDCache: [String: String] = [:]
+
+    static func cachedBundleID(forAppPath appPath: String) -> String? {
+        bundleCacheLock.lock()
+        if let cached = bundleIDCache[appPath] {
+            bundleCacheLock.unlock()
+            return cached.isEmpty ? nil : cached
+        }
+        bundleCacheLock.unlock()
+        let resolved = Bundle(path: appPath)?.bundleIdentifier ?? ""
+        bundleCacheLock.lock()
+        bundleIDCache[appPath] = resolved
+        bundleCacheLock.unlock()
+        return resolved.isEmpty ? nil : resolved
+    }
+
     private static func owningAppBundleID(pid: pid_t?, reported: String?) -> String? {
         if let pid, let app = NSRunningApplication(processIdentifier: pid) {
             if app.activationPolicy == .regular { return app.bundleIdentifier }
             // A helper (browser renderer, WebKit service…): find the .app it lives in.
             if let path = app.executableURL?.path, let range = path.range(of: ".app/"),
-               let id = Bundle(path: String(path[..<range.lowerBound]) + ".app")?.bundleIdentifier,
+               let id = cachedBundleID(forAppPath: String(path[..<range.lowerBound]) + ".app"),
                NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.activationPolicy == .regular }) {
                 return id
             }

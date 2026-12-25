@@ -38,6 +38,14 @@ public struct Timeline: Codable, Equatable {
     /// Mark `[from, to)` as `kind`, overwriting whatever was recorded there.
     public mutating func record(_ kind: SegmentKind, from: Date, to: Date) {
         guard to > from else { return }
+        if let last = segments.last, from >= last.end {
+            if last.kind == kind, from.timeIntervalSince(last.end) <= 15 {
+                segments[segments.count - 1].end = max(last.end, to)
+            } else {
+                segments.append(TimelineSegment(start: from, end: to, kind: kind))
+            }
+            return
+        }
         var result: [TimelineSegment] = []
         result.reserveCapacity(segments.count + 2)
         for s in segments {

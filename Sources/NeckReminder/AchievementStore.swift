@@ -24,6 +24,7 @@ final class AchievementStore: ObservableObject {
     }
 
     private let url: URL
+    private let ioQueue = DispatchQueue(label: "NeckReminder.AchievementStoreIO", qos: .utility)
 
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -90,6 +91,9 @@ final class AchievementStore: ObservableObject {
 
     private func save() {
         let stored = Stored(log: log, unlocked: unlocked)
-        if let data = try? JSONEncoder().encode(stored) { try? data.write(to: url, options: .atomic) }
+        let targetURL = url
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(stored) { try? data.write(to: targetURL, options: .atomic) }
+        }
     }
 }

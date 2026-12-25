@@ -334,12 +334,17 @@ struct RoutinePlayerView: View {
                 Spacer()
                 voiceButton
                 textSizeButtons
-                Text(tr("剩余 \(formatClock(session.totalRemaining))", "\(formatClock(session.totalRemaining)) left"))
-                    .monospacedDigit()
-                    .foregroundColor(.secondary)
+                TimelineView(.animation(minimumInterval: 0.25, paused: session.isPaused)) { context in
+                    Text(tr("剩余 \(formatClock(session.totalRemaining(at: context.date)))",
+                            "\(formatClock(session.totalRemaining(at: context.date))) left"))
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
             }
-            ProgressView(value: session.overallProgress)
-                .tint(Palette.accent)
+            TimelineView(.animation(minimumInterval: 0.25, paused: session.isPaused)) { context in
+                ProgressView(value: session.overallProgress(at: context.date))
+                    .tint(Palette.accent)
+            }
             Text(tr("第 \(session.index + 1) / \(routine.steps.count) 个动作", "Step \(session.index + 1) of \(routine.steps.count)"))
                 .scaledFont(10.5)
                 .foregroundColor(.secondary)
@@ -393,31 +398,35 @@ struct RoutinePlayerView: View {
     private func stepView(_ step: RoutineStep) -> some View {
         let preparing = session.phase == .prepare
         return HStack(alignment: .top, spacing: 28) {
-            ZStack {
-                ProgressRing(progress: 1 - session.stepRemaining / session.phaseLength, lineWidth: 12,
-                             gradient: preparing ? Self.prepGradient : Palette.gradient)
-                VStack(spacing: 4) {
-                    if preparing {
-                        Text(tr("准备", "Get ready"))
-                            .scaledFont(14, weight: .semibold)
-                            .foregroundColor(.orange)
-                    } else {
-                        Image(systemName: step.exercise.symbol)
-                            .scaledFont(30)
-                            .foregroundColor(Palette.accent)
-                    }
-                    Text(preparing ? "\(Int(session.stepRemaining.rounded(.up)))" : formatClock(session.stepRemaining))
-                        .scaledFont(preparing ? 48 : 40, weight: .bold, design: .rounded)
-                        .monospacedDigit()
-                        .singleLineFitted(maxWidth: 148)
-                    if preparing {
-                        Text(tr("然后做 \(formatClock(TimeInterval(step.seconds)))", "then \(formatClock(TimeInterval(step.seconds)))"))
-                            .scaledFont(11)
-                            .foregroundColor(.secondary)
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: session.isPaused)) { context in
+                let remaining = session.stepRemaining(at: context.date)
+                ZStack {
+                    ProgressRing(progress: 1 - remaining / session.phaseLength, lineWidth: 12,
+                                 gradient: preparing ? Self.prepGradient : Palette.gradient,
+                                 animate: false)
+                    VStack(spacing: 4) {
+                        if preparing {
+                            Text(tr("准备", "Get ready"))
+                                .scaledFont(14, weight: .semibold)
+                                .foregroundColor(.orange)
+                        } else {
+                            Image(systemName: step.exercise.symbol)
+                                .scaledFont(30)
+                                .foregroundColor(Palette.accent)
+                        }
+                        Text(preparing ? "\(Int(remaining.rounded(.up)))" : formatClock(remaining))
+                            .scaledFont(preparing ? 48 : 40, weight: .bold, design: .rounded)
+                            .monospacedDigit()
                             .singleLineFitted(maxWidth: 148)
-                    }
-                    if session.isPaused {
-                        Text(tr("已暂停", "Paused")).scaledFont(10.5).foregroundColor(.orange)
+                        if preparing {
+                            Text(tr("然后做 \(formatClock(TimeInterval(step.seconds)))", "then \(formatClock(TimeInterval(step.seconds)))"))
+                                .scaledFont(11)
+                                .foregroundColor(.secondary)
+                                .singleLineFitted(maxWidth: 148)
+                        }
+                        if session.isPaused {
+                            Text(tr("已暂停", "Paused")).scaledFont(10.5).foregroundColor(.orange)
+                        }
                     }
                 }
             }

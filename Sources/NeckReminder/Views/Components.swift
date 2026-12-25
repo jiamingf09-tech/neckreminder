@@ -38,6 +38,7 @@ struct ProgressRing: View {
     var progress: Double
     var lineWidth: CGFloat = 14
     var gradient: LinearGradient = Palette.gradient
+    var animate: Bool = true
 
     var body: some View {
         ZStack {
@@ -46,7 +47,7 @@ struct ProgressRing: View {
                 .trim(from: 0, to: max(0.001, min(1, progress)))
                 .stroke(gradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.easeInOut(duration: 0.4), value: progress)
+                .animation(animate ? .easeInOut(duration: 0.4) : nil, value: progress)
         }
     }
 }
